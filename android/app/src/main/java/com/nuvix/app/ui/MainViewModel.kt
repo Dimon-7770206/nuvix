@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvix.app.ble.BleStatus
+import com.nuvix.app.ble.ConnectionState
+import com.nuvix.app.ble.EyeMode
 import com.nuvix.app.ble.NuvixBleManager
 import com.nuvix.app.ble.NuvixProtocol
 import com.nuvix.app.data.SavedTextEntry
@@ -22,7 +24,9 @@ data class MainUiState(
     val previewLines: List<String> = listOf(" "),
     val previewScroll: Int = 0,
     val utf8ByteCount: Int = 0,
-    val history: List<SavedTextEntry> = emptyList()
+    val history: List<SavedTextEntry> = emptyList(),
+    val isEyesMode: Boolean = false,
+    val selectedEyeMode: EyeMode = EyeMode.AUTO
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -93,10 +97,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bleManager.clearError()
     }
 
+    fun activateRobotEyes(mode: EyeMode = _uiState.value.selectedEyeMode) {
+        _uiState.value = _uiState.value.copy(
+            isEyesMode = true,
+            selectedEyeMode = mode
+        )
+
+        if (bleStatus.value.connectionState != ConnectionState.CONNECTED) {
+            _messages.tryEmit("Showing ${mode.label} robot eyes preview. Connect to NUVIX to display on OLED.")
+            return
+        }
+
+        viewModelScope.launch {
+            val result = bleManager.sendRobotEyes(mode)
+            result.onSuccess {
+                _messages.tryEmit("Robot eyes (${mode.label}) active on NUVIX.")
+            }.onFailure { error ->
+                _messages.tryEmit(error.message ?: "Failed to activate robot eyes.")
+            }
+        }
+    }
+
+    fun exitRobotEyesMode() {
+        _uiState.value = _uiState.value.copy(isEyesMode = false)
+        if (bleStatus.value.connectionState == ConnectionState.CONNECTED) {
+            val text = _uiState.value.editorText
+            if (text.isNotEmpty()) {
+                sendTextInternal(text)
+            } else {
+                clearOledScreen()
+            }
+        }
+    }
+
     fun sendCurrentText() {
         val text = _uiState.value.editorText
         if (text.isEmpty()) {
-            _messages.tryEmit("Спочатку введіть текст.")
+            _messages.tryEmit("Enter some text first.")
             return
         }
         sendTextInternal(text)
@@ -109,7 +146,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadHistoryEntry(entry: SavedTextEntry) {
         onEditorTextChanged(entry.text)
-        _uiState.value = _uiState.value.copy(previewScroll = 0)
+        _uiState.value = _uiState.value.copy(previewScroll = 0, isEyesMode = false)
     }
 
     fun deleteHistoryEntry(id: Long) {
@@ -118,16 +155,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearHistory() {
         _uiState.value = _uiState.value.copy(history = historyStore.clearAll())
-        _messages.tryEmit("Історію очищено.")
+        _messages.tryEmit("History cleared.")
     }
 
     fun clearOledScreen() {
         viewModelScope.launch {
             val result = bleManager.clearScreen()
             result.onSuccess {
-                _messages.tryEmit("Екран NUVIX очищено.")
+                _uiState.value = _uiState.value.copy(isEyesMode = false)
+                _messages.tryEmit("NUVIX screen cleared.")
             }.onFailure { error ->
-                _messages.tryEmit(error.message ?: "Не вдалося очистити екран.")
+                _messages.tryEmit(error.message ?: "Failed to clear screen.")
             }
         }
     }
@@ -136,7 +174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val byteSize = text.toByteArray(Charsets.UTF_8).size
         if (byteSize > NuvixProtocol.MAX_TEXT_BYTES) {
             _messages.tryEmit(
-                "Текст завеликий: $byteSize / ${NuvixProtocol.MAX_TEXT_BYTES} байт."
+                "Text is too large: $byteSize / ${NuvixProtocol.MAX_TEXT_BYTES} bytes."
             )
             return
         }
@@ -145,10 +183,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = bleManager.sendText(text)
             result.onSuccess { sentBytes ->
                 val updatedHistory = historyStore.addEntry(text)
-                _uiState.value = _uiState.value.copy(history = updatedHistory)
-                _messages.tryEmit("Надіслано $sentBytes байт на NUVIX.")
+                _uiState.value = _uiState.value.copy(
+                    history = updatedHistory,
+                    isEyesMode = false
+                )
+                _messages.tryEmit("Sent $sentBytes bytes to NUVIX.")
             }.onFailure { error ->
-                _messages.tryEmit(error.message ?: "Помилка відправки.")
+                _messages.tryEmit(error.message ?: "Send error.")
             }
         }
     }

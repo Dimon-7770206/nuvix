@@ -1,8 +1,8 @@
 package com.nuvix.app.oled
 
 /**
- * Повторює логіку перенесення рядків прошивки XIAO ESP32-C3:
- * OLED 128x64, шрифт u8g2_font_6x12_t_cyrillic (6 px/символ → 21 символ у рядку, 5 рядків на екран).
+ * Mirrors the line-wrapping logic of the XIAO ESP32-C3 firmware:
+ * OLED 128x64, font u8g2_font_6x12_t_cyrillic (6 px/char -> 21 chars/line, 5 lines/screen).
  */
 object OledPreviewFormatter {
     const val MAX_CHARS_PER_LINE = 21
@@ -63,7 +63,7 @@ object OledPreviewFormatter {
                     if (tokenLen <= MAX_CHARS_PER_LINE) {
                         currentLine.append(token)
                     } else {
-                        // Слово довше за 21 символ — ріжемо по цілих Unicode code points
+                        // Word exceeds 21 chars — split cleanly on Unicode code points
                         var i = 0
                         while (i < token.length) {
                             val cp = token.codePointAt(i)

@@ -30,7 +30,7 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(
                 this,
-                "Потрібні дозволи Bluetooth для пошуку та підключення до NUVIX.",
+                "Bluetooth permissions are required to scan and connect to NUVIX.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -44,7 +44,7 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(
                 this,
-                "Увімкніть Bluetooth, щоб підключитися до NUVIX.",
+                "Enable Bluetooth to connect to NUVIX.",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -78,7 +78,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestPermissionsAndConnect() {
         if (!viewModel.isBluetoothAvailable()) {
-            Toast.makeText(this, "Пристрій не підтримує Bluetooth LE.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "This device does not support Bluetooth LE.", Toast.LENGTH_LONG).show()
             return
         }
 
@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
             } catch (_: SecurityException) {
                 Toast.makeText(
                     this,
-                    "Не вдалося відкрити системний запит Bluetooth. Увімкніть його вручну.",
+                    "Could not open the Bluetooth prompt. Enable Bluetooth manually.",
                     Toast.LENGTH_LONG
                 ).show()
             }

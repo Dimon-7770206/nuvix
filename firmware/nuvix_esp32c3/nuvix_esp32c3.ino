@@ -5,19 +5,28 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <cmath>
 
 // =============================================================================
-//  NUVIX — XIAO ESP32-C3 + OLED 128x64 (U8g2) + NimBLE-Arduino 2.x
-//  Підтримує довгі UTF-8 тексти (кирилиця) через фреймований протокол NUS
+//  NUVIX — Seeed Studio XIAO ESP32-C3 + 0.96" OLED 128x64 (SSD1306, I2C)
+//  Libraries: U8g2 + NimBLE-Arduino 2.x
+//  Features:
+//    - Long UTF-8 text (English, Cyrillic, etc.) via framed Nordic UART (NUS)
+//    - Animated robot eyes mode (Auto, Normal, Happy, Surprised, Sleepy, Wink)
 // =============================================================================
 
-// OLED 128x64: SDA = D5, SCL = D4
+// OLED 128x64 I2C pins: SDA = D5 (GPIO 7), SCL = D4 (GPIO 6)
+#define OLED_SDA_PIN D5
+#define OLED_SCL_PIN D4
+
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(
   U8G2_R0,
   U8X8_PIN_NONE
 );
 
-// Кнопки прокручування
+// Push buttons (wired to GND with internal pull-up)
+// In text mode:  D1 = scroll up, D2 = scroll down
+// In eyes mode:  D1 = next expression, D2 = exit back to text
 #define BUTTON_UP D1
 #define BUTTON_DOWN D2
 
@@ -26,32 +35,51 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(
 #define CHAR_RX_UUID "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CHAR_TX_UUID "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 
-// Опкоди фреймованого протоколу NUVIX (від Android-додатка)
-static constexpr uint8_t OP_START = 0x01; // Початок нового повідомлення (+ перша порція UTF-8)
-static constexpr uint8_t OP_CHUNK = 0x02; // Продовження повідомлення (+ наступна порція UTF-8)
-static constexpr uint8_t OP_END   = 0x03; // Кінець повідомлення — відобразити на OLED
-static constexpr uint8_t OP_CLEAR = 0x04; // Очистити екран
+// NUVIX framed protocol opcodes (matches the Android app)
+static constexpr uint8_t OP_START = 0x01; // Start new message (+ first UTF-8 chunk)
+static constexpr uint8_t OP_CHUNK = 0x02; // Continuation chunk (+ UTF-8 data)
+static constexpr uint8_t OP_END   = 0x03; // End message — render assembled text on OLED
+static constexpr uint8_t OP_CLEAR = 0x04; // Clear OLED screen
+static constexpr uint8_t OP_EYES  = 0x05; // Enter animated robot eyes mode (+ optional 1-byte mode)
 
-// Безпечні ліміти
+// Robot eyes expression modes (0..5)
+enum EyeMode : uint8_t {
+  EYE_AUTO      = 0,
+  EYE_NORMAL    = 1,
+  EYE_HAPPY     = 2,
+  EYE_SURPRISED = 3,
+  EYE_SLEEPY    = 4,
+  EYE_WINK      = 5,
+  EYE_MODE_COUNT = 6
+};
+
+// Safe limits and timings
 static constexpr int VISIBLE_LINES = 5;
 static constexpr int SCREEN_WIDTH = 128;
-static constexpr size_t MAX_TEXT_BYTES = 32768; // ~16 000 українських літер
+static constexpr int SCREEN_HEIGHT = 64;
+static constexpr uint16_t RX_MAX_LEN = 512;
+static constexpr size_t MAX_TEXT_BYTES = 32768; // ~16,000 Cyrillic or 32,768 ASCII chars
 static constexpr unsigned long DEBOUNCE_MS = 160;
 static constexpr unsigned long FRAME_TIMEOUT_MS = 8000;
+static constexpr unsigned long EYE_FRAME_INTERVAL_MS = 33; // ~30 FPS
 
-// Початковий текст
+// Status messages
 const char* TEXT_WAITING = "Waiting for connection";
 const char* TEXT_CONNECTED = "Connected";
 
+// Text display state
 std::vector<std::string> textLines;
 int scrollPosition = 0;
 unsigned long lastPress = 0;
 
-// BLE стан
+// BLE state
+NimBLEServer* gServer = nullptr;
 NimBLECharacteristic* pTxChar = nullptr;
 volatile bool deviceConnected = false;
+bool lastObservedConnected = false;
+unsigned long lastConnCheckMs = 0;
 
-// Буфери та синхронізація між BLE-потоком і loop()
+// Thread-safe buffers between BLE callbacks and loop()
 SemaphoreHandle_t textMutex = nullptr;
 std::string rxAssemblyBuffer;
 bool receivingFramed = false;
@@ -60,16 +88,48 @@ unsigned long lastRxMillis = 0;
 std::string pendingText;
 volatile bool hasNewText = false;
 volatile bool pendingClear = false;
+volatile bool pendingEyes = false;
+volatile uint8_t pendingEyeMode = EYE_AUTO;
 std::string pendingAck;
 volatile bool hasPendingAck = false;
 
-// Допоміжна функція для безпечного запису ACK у чергу (викликати під textMutex)
+// Dedicated connection status flags (never lost in races with text writes)
+volatile bool pendingStatusUpdate = false;
+volatile bool pendingStatusConnected = false;
+
+// Robot eyes animation state
+struct RobotEyesState {
+  bool active = false;
+  uint8_t selectedMode = EYE_AUTO;   // Mode requested by user/app
+  uint8_t currentMood = EYE_NORMAL;  // Actual displayed mood (changes automatically in EYE_AUTO)
+
+  float gazeX = 0.0f;
+  float gazeY = 0.0f;
+  float targetGazeX = 0.0f;
+  float targetGazeY = 0.0f;
+
+  float openL = 1.0f;
+  float openR = 1.0f;
+
+  bool blinking = false;
+  bool doubleBlinkPending = false;
+  unsigned long blinkStartMs = 0;
+  unsigned long nextBlinkMs = 0;
+  unsigned long nextGazeMs = 0;
+  unsigned long nextMoodMs = 0;
+  unsigned long lastFrameMs = 0;
+  unsigned long winkStartMs = 0;
+} eyes;
+
+// =============================================================================
+//  Helper utilities
+// =============================================================================
+
 void queueAckLocked(const std::string& msg) {
   pendingAck = msg;
   hasPendingAck = true;
 }
 
-// Надсилає ACK на телефон через TX Notify (викликати з loop() без м'ютекса)
 void sendBleAck(const std::string& msg) {
   if (deviceConnected && pTxChar != nullptr && !msg.empty()) {
     pTxChar->setValue(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
@@ -77,20 +137,17 @@ void sendBleAck(const std::string& msg) {
   }
 }
 
-// Повертає довжину одного UTF-8 символу в байтах
 size_t utf8CharLen(unsigned char c) {
   if ((c & 0x80) == 0)    return 1;
   if ((c & 0xE0) == 0xC0) return 2;
   if ((c & 0xF0) == 0xE0) return 3;
   if ((c & 0xF8) == 0xF0) return 4;
-  return 1; // захист від некоректного байта
+  return 1;
 }
 
-// Очищає обрізані/биті UTF-8 послідовності на кінці (на випадок збою передачі)
 void sanitizeUtf8Trailing(std::string& s) {
   if (s.empty()) return;
   size_t len = s.size();
-  // Шукаємо старт останнього UTF-8 символу (не більше 3 байтів назад)
   size_t checkFrom = (len > 4) ? (len - 4) : 0;
   for (size_t i = len; i > checkFrom; --i) {
     unsigned char c = static_cast<unsigned char>(s[i - 1]);
@@ -104,7 +161,17 @@ void sanitizeUtf8Trailing(std::string& s) {
   }
 }
 
-// Розбиває UTF-8 текст на рядки під ширину OLED (128 px)
+void drawSafeRBox(int x, int y, int w, int h, int r) {
+  if (w < 2 || h < 2) return;
+  int maxR = ((w < h) ? w : h) / 2;
+  int clampedR = (r < 0) ? 0 : ((r > maxR) ? maxR : r);
+  oled.drawRBox(x, y, w, h, clampedR);
+}
+
+// =============================================================================
+//  Text rendering
+// =============================================================================
+
 void setDisplayText(const std::string& rawText) {
   std::string text = rawText;
   sanitizeUtf8Trailing(text);
@@ -173,7 +240,6 @@ void setDisplayText(const std::string& rawText) {
         if (oled.getUTF8Width(token.c_str()) <= SCREEN_WIDTH) {
           currentLine = token;
         } else {
-          // Слово довше за екран — ріжемо по цілих UTF-8 символах
           size_t i = 0;
           while (i < token.size()) {
             size_t len = utf8CharLen(static_cast<unsigned char>(token[i]));
@@ -204,6 +270,7 @@ void setDisplayText(const std::string& rawText) {
 }
 
 void drawScreen() {
+  oled.setDrawColor(1);
   oled.clearBuffer();
   oled.setFont(u8g2_font_6x12_t_cyrillic);
 
@@ -225,101 +292,360 @@ void clearDisplayScreen() {
   textLines.clear();
   textLines.push_back(" ");
   scrollPosition = 0;
+  oled.setDrawColor(1);
   oled.clearBuffer();
   oled.sendBuffer();
 }
 
+// =============================================================================
+//  Animated robot eyes (128x64 OLED)
+// =============================================================================
+
+void startRobotEyes(uint8_t mode) {
+  if (mode >= EYE_MODE_COUNT) mode = EYE_AUTO;
+  const unsigned long now = millis();
+
+  eyes.active = true;
+  eyes.selectedMode = mode;
+  eyes.currentMood = (mode == EYE_AUTO) ? EYE_NORMAL : mode;
+  eyes.targetGazeX = 0.0f;
+  eyes.targetGazeY = 0.0f;
+  eyes.blinking = false;
+  eyes.doubleBlinkPending = false;
+  eyes.nextBlinkMs = now + random(1200, 2600);
+  eyes.nextGazeMs = now + random(900, 2000);
+  eyes.nextMoodMs = now + random(5500, 8500);
+  eyes.winkStartMs = now;
+  eyes.lastFrameMs = 0; // Render immediately on next loop tick
+
+  Serial.printf("[EYES] Started mode=%u\n", static_cast<unsigned>(mode));
+}
+
+void stopRobotEyes() {
+  eyes.active = false;
+  oled.setDrawColor(1);
+}
+
+void updateAndDrawRobotEyes() {
+  const unsigned long now = millis();
+  if (now - eyes.lastFrameMs < EYE_FRAME_INTERVAL_MS) return;
+  eyes.lastFrameMs = now;
+
+  // Automatically cycle expressions in AUTO mode
+  if (eyes.selectedMode == EYE_AUTO && now >= eyes.nextMoodMs) {
+    static const uint8_t autoPool[] = {
+      EYE_NORMAL, EYE_NORMAL, EYE_HAPPY, EYE_SURPRISED, EYE_SLEEPY, EYE_WINK
+    };
+    const size_t poolLen = sizeof(autoPool) / sizeof(autoPool[0]);
+    uint8_t next = autoPool[random(0, static_cast<long>(poolLen))];
+    if (next == eyes.currentMood && next != EYE_NORMAL) {
+      next = EYE_NORMAL;
+    }
+    eyes.currentMood = next;
+    eyes.winkStartMs = now;
+    eyes.nextMoodMs = now + (next == EYE_NORMAL ? random(5000, 8000) : random(3500, 5500));
+  }
+
+  // Pick new gaze target periodically
+  if (now >= eyes.nextGazeMs) {
+    if (eyes.currentMood == EYE_SURPRISED) {
+      eyes.targetGazeX = random(-3, 4);
+      eyes.targetGazeY = random(-3, 3);
+      eyes.nextGazeMs = now + random(600, 1200);
+    } else if (eyes.currentMood == EYE_SLEEPY) {
+      eyes.targetGazeX = random(-4, 5);
+      eyes.targetGazeY = 3.0f;
+      eyes.nextGazeMs = now + random(2000, 3500);
+    } else if (eyes.currentMood == EYE_HAPPY) {
+      eyes.targetGazeX = random(-4, 5);
+      eyes.targetGazeY = -2.0f;
+      eyes.nextGazeMs = now + random(1500, 2600);
+    } else {
+      int pick = random(0, 10);
+      if (pick < 3) {
+        eyes.targetGazeX = 0.0f;
+        eyes.targetGazeY = 0.0f;
+      } else {
+        eyes.targetGazeX = random(-10, 11);
+        eyes.targetGazeY = random(-6, 7);
+      }
+      eyes.nextGazeMs = now + random(900, 2400);
+    }
+  }
+
+  // Smooth gaze interpolation
+  eyes.gazeX += (eyes.targetGazeX - eyes.gazeX) * 0.22f;
+  eyes.gazeY += (eyes.targetGazeY - eyes.gazeY) * 0.22f;
+
+  // Base eye openness for the active mood
+  float targetOpenL = 1.0f;
+  float targetOpenR = 1.0f;
+
+  switch (eyes.currentMood) {
+    case EYE_SURPRISED:
+      targetOpenL = 1.24f;
+      targetOpenR = 1.24f;
+      break;
+    case EYE_SLEEPY:
+      targetOpenL = 0.44f;
+      targetOpenR = 0.44f;
+      break;
+    case EYE_HAPPY:
+      targetOpenL = 0.96f;
+      targetOpenR = 0.96f;
+      break;
+    case EYE_WINK: {
+      unsigned long phase = (now - eyes.winkStartMs) % 2600;
+      targetOpenL = 1.02f;
+      targetOpenR = (phase < 1100) ? 0.14f : 1.02f;
+      break;
+    }
+    case EYE_NORMAL:
+    default:
+      targetOpenL = 1.0f;
+      targetOpenR = 1.0f;
+      break;
+  }
+
+  // Blinking state machine (disabled during an active wink hold)
+  if (!eyes.blinking && now >= eyes.nextBlinkMs && eyes.currentMood != EYE_WINK) {
+    eyes.blinking = true;
+    eyes.blinkStartMs = now;
+    if (!eyes.doubleBlinkPending && random(0, 5) == 0) {
+      eyes.doubleBlinkPending = true;
+    }
+  }
+
+  if (eyes.blinking) {
+    unsigned long elapsed = now - eyes.blinkStartMs;
+    if (elapsed < 85) {
+      targetOpenL = 0.08f;
+      targetOpenR = 0.08f;
+    } else if (elapsed < 195) {
+      // Opening back up smoothly
+    } else {
+      eyes.blinking = false;
+      if (eyes.doubleBlinkPending) {
+        eyes.doubleBlinkPending = false;
+        eyes.nextBlinkMs = now + 170;
+      } else {
+        eyes.nextBlinkMs = (eyes.currentMood == EYE_SLEEPY)
+          ? now + random(1800, 3200)
+          : now + random(2400, 5200);
+      }
+    }
+  }
+
+  eyes.openL += (targetOpenL - eyes.openL) * 0.42f;
+  eyes.openR += (targetOpenR - eyes.openR) * 0.42f;
+
+  // Subtle idle breathing bob
+  float bobY = sinf(static_cast<float>(now) * (eyes.currentMood == EYE_HAPPY ? 0.006f : 0.0022f)) *
+               (eyes.currentMood == EYE_HAPPY ? 2.2f : 1.1f);
+
+  // Subtle perspective width boost when eyes look toward left/right
+  int baseW = 36;
+  int baseH = 34;
+  if (eyes.currentMood == EYE_SURPRISED) {
+    baseW = 38;
+    baseH = 36;
+  } else if (eyes.currentMood == EYE_SLEEPY) {
+    baseW = 36;
+    baseH = 32;
+  }
+
+  int centerY = 32 + static_cast<int>(roundf(eyes.gazeY + bobY));
+  int leftCX  = 37 + static_cast<int>(roundf(eyes.gazeX));
+  int rightCX = 91 + static_cast<int>(roundf(eyes.gazeX));
+
+  int leftW  = baseW + (eyes.gazeX < -4.0f ? 2 : 0);
+  int rightW = baseW + (eyes.gazeX >  4.0f ? 2 : 0);
+  int leftH  = static_cast<int>(roundf(baseH * eyes.openL));
+  int rightH = static_cast<int>(roundf(baseH * eyes.openR));
+
+  if (leftH < 3) leftH = 3;
+  if (rightH < 3) rightH = 3;
+  if (leftH > 50) leftH = 50;
+  if (rightH > 50) rightH = 50;
+
+  int leftX  = leftCX - leftW / 2;
+  int leftY  = centerY - leftH / 2;
+  int rightX = rightCX - rightW / 2;
+  int rightY = centerY - rightH / 2;
+
+  oled.clearBuffer();
+  oled.setDrawColor(1);
+
+  if (eyes.currentMood == EYE_HAPPY && !eyes.blinking) {
+    // Joyful upward-curved eyes
+    drawSafeRBox(leftX, leftY, leftW, leftH, 11);
+    drawSafeRBox(rightX, rightY, rightW, rightH, 11);
+    oled.setDrawColor(0);
+    oled.drawDisc(leftCX, centerY + 18, 22, U8G2_DRAW_ALL);
+    oled.drawDisc(rightCX, centerY + 18, 22, U8G2_DRAW_ALL);
+    oled.setDrawColor(1);
+  } else {
+    drawSafeRBox(leftX, leftY, leftW, leftH, 9);
+    drawSafeRBox(rightX, rightY, rightW, rightH, 9);
+
+    // Droopy upper eyelids for sleepy mood
+    if (eyes.currentMood == EYE_SLEEPY) {
+      oled.setDrawColor(0);
+      oled.drawBox(leftX - 1, leftY - 2, leftW + 2, (leftH / 3) + 2);
+      oled.drawBox(rightX - 1, rightY - 2, rightW + 2, (rightH / 3) + 2);
+      oled.setDrawColor(1);
+    }
+
+    // Playful smiling bar on the winking eye
+    if (eyes.currentMood == EYE_WINK && eyes.openR < 0.35f) {
+      oled.setDrawColor(0);
+      oled.drawDisc(rightCX, centerY + 10, 12, U8G2_DRAW_ALL);
+      oled.setDrawColor(1);
+      drawSafeRBox(rightCX - 16, centerY - 3, 32, 6, 3);
+    }
+  }
+
+  oled.sendBuffer();
+}
+
+// =============================================================================
+//  BLE callbacks and setup
+// =============================================================================
+
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     deviceConnected = true;
-    if (textMutex != nullptr && xSemaphoreTake(textMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-      pendingText = TEXT_CONNECTED;
-      hasNewText = true;
-      xSemaphoreGive(textMutex);
-    }
-    Serial.printf("BLE: підключився %s\n", connInfo.getAddress().toString().c_str());
+    pendingStatusConnected = true;
+    pendingStatusUpdate = true;
+
+    // Faster disconnect detection (supervision timeout = 200 * 10ms = 2 s)
+    pServer->updateConnParams(connInfo.getConnHandle(), 12, 24, 0, 200);
+
+    Serial.printf("[BLE] Connected: %s (count=%d)\n",
+                  connInfo.getAddress().toString().c_str(),
+                  pServer->getConnectedCount());
   }
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
-    deviceConnected = false;
+    deviceConnected = (pServer->getConnectedCount() > 0);
+    if (!deviceConnected) {
+      pendingStatusConnected = false;
+      pendingStatusUpdate = true;
+    }
+
     if (textMutex != nullptr && xSemaphoreTake(textMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       rxAssemblyBuffer.clear();
       receivingFramed = false;
-      pendingText = TEXT_WAITING;
-      hasNewText = true;
+      hasNewText = false;
+      pendingClear = false;
+      pendingEyes = false;
       xSemaphoreGive(textMutex);
     }
-    Serial.printf("BLE: відключено (reason=%d), перезапуск реклами\n", reason);
-    NimBLEDevice::getAdvertising()->start();
+
+    Serial.printf("[BLE] Disconnected (reason=%d, count=%d)\n",
+                  reason, pServer->getConnectedCount());
   }
 
   void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
-    Serial.printf("BLE: новий MTU = %u\n", MTU);
+    Serial.printf("[BLE] MTU changed to: %u\n", MTU);
   }
 };
 
 class RxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
-    std::string rxValue = pCharacteristic->getValue();
-    if (rxValue.empty() || textMutex == nullptr) return;
+    NimBLEAttValue rxVal = pCharacteristic->getValue();
+    const uint8_t* data = rxVal.data();
+    const size_t len = rxVal.size();
 
-    if (xSemaphoreTake(textMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    if (data == nullptr || len == 0 || textMutex == nullptr) {
+      Serial.println("[RX] Empty write ignored");
       return;
     }
 
-    const uint8_t opcode = static_cast<uint8_t>(rxValue[0]);
+    const uint8_t opcode = data[0];
+    Serial.printf("[RX] len=%u, op=0x%02X\n", static_cast<unsigned>(len), opcode);
+
+    if (xSemaphoreTake(textMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+      Serial.println("[RX] WARNING: textMutex timeout!");
+      return;
+    }
+
     const unsigned long now = millis();
 
     if (opcode == OP_START) {
       rxAssemblyBuffer.clear();
       receivingFramed = true;
       lastRxMillis = now;
-      if (rxValue.size() > 1) {
-        size_t payloadLen = rxValue.size() - 1;
+      if (len > 1) {
+        size_t payloadLen = len - 1;
         if (payloadLen <= MAX_TEXT_BYTES) {
-          rxAssemblyBuffer.append(rxValue.data() + 1, payloadLen);
+          rxAssemblyBuffer.append(reinterpret_cast<const char*>(data + 1), payloadLen);
         } else {
-          rxAssemblyBuffer.append(rxValue.data() + 1, MAX_TEXT_BYTES);
+          rxAssemblyBuffer.append(reinterpret_cast<const char*>(data + 1), MAX_TEXT_BYTES);
           queueAckLocked("ERR:TOO_LARGE");
         }
       }
+      Serial.printf("[RX] START -> buf=%u\n", static_cast<unsigned>(rxAssemblyBuffer.size()));
     } else if (opcode == OP_CHUNK) {
       if (receivingFramed) {
         lastRxMillis = now;
-        size_t payloadLen = rxValue.size() - 1;
+        size_t payloadLen = len - 1;
         if (rxAssemblyBuffer.size() + payloadLen <= MAX_TEXT_BYTES) {
-          rxAssemblyBuffer.append(rxValue.data() + 1, payloadLen);
+          rxAssemblyBuffer.append(reinterpret_cast<const char*>(data + 1), payloadLen);
         } else {
           size_t remain = (rxAssemblyBuffer.size() < MAX_TEXT_BYTES)
                             ? (MAX_TEXT_BYTES - rxAssemblyBuffer.size())
                             : 0;
           if (remain > 0) {
-            rxAssemblyBuffer.append(rxValue.data() + 1, remain);
+            rxAssemblyBuffer.append(reinterpret_cast<const char*>(data + 1), remain);
           }
           queueAckLocked("ERR:TOO_LARGE");
         }
+        Serial.printf("[RX] CHUNK -> buf=%u\n", static_cast<unsigned>(rxAssemblyBuffer.size()));
+      } else {
+        Serial.println("[RX] CHUNK ignored (no START)");
       }
     } else if (opcode == OP_END) {
       if (receivingFramed) {
         pendingText.swap(rxAssemblyBuffer);
         rxAssemblyBuffer.clear();
         receivingFramed = false;
+        pendingEyes = false;
+        pendingClear = false;
         hasNewText = true;
         queueAckLocked("OK:" + std::to_string(pendingText.size()));
+        Serial.printf("[RX] END -> total=%u bytes\n", static_cast<unsigned>(pendingText.size()));
+      } else {
+        Serial.println("[RX] END ignored (no START)");
       }
     } else if (opcode == OP_CLEAR) {
       rxAssemblyBuffer.clear();
       receivingFramed = false;
       pendingClear = true;
+      pendingEyes = false;
       hasNewText = false;
       queueAckLocked("OK:CLEAR");
-    } else {
-      // Сумісність зі звичайним текстовим записом (наприклад, із nRF Connect)
+      Serial.println("[RX] CLEAR");
+    } else if (opcode == OP_EYES) {
       rxAssemblyBuffer.clear();
       receivingFramed = false;
-      pendingText = rxValue;
+      hasNewText = false;
+      pendingClear = false;
+      uint8_t mode = (len > 1 && data[1] < EYE_MODE_COUNT) ? data[1] : EYE_AUTO;
+      pendingEyeMode = mode;
+      pendingEyes = true;
+      queueAckLocked("OK:EYES:" + std::to_string(mode));
+      Serial.printf("[RX] EYES -> mode=%u\n", static_cast<unsigned>(mode));
+    } else {
+      // Compatibility with plain text writes (e.g., from nRF Connect)
+      rxAssemblyBuffer.clear();
+      receivingFramed = false;
+      pendingEyes = false;
+      pendingClear = false;
+      pendingText.assign(reinterpret_cast<const char*>(data), len);
       hasNewText = true;
       queueAckLocked("OK:" + std::to_string(pendingText.size()));
+      Serial.printf("[RX] PLAIN -> %u bytes\n", static_cast<unsigned>(pendingText.size()));
     }
 
     xSemaphoreGive(textMutex);
@@ -328,23 +654,27 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 
 void setupBLE() {
   NimBLEDevice::init("NUVIX");
-  NimBLEDevice::setMTU(517);
+  bool mtuOk = NimBLEDevice::setMTU(517);
+  Serial.printf("[BLE] init OK, setMTU(517)=%s\n", mtuOk ? "true" : "false");
 
-  NimBLEServer* pServer = NimBLEDevice::createServer();
-  pServer->setCallbacks(new ServerCallbacks());
+  gServer = NimBLEDevice::createServer();
+  gServer->setCallbacks(new ServerCallbacks());
+  gServer->advertiseOnDisconnect(true);
 
-  NimBLEService* pService = pServer->createService(SERVICE_UUID);
+  NimBLEService* pService = gServer->createService(SERVICE_UUID);
 
+  // Explicit maxLen = 512 bytes for high-throughput BLE frames
   NimBLECharacteristic* pRxChar = pService->createCharacteristic(
     CHAR_RX_UUID,
-    NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
+    NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR,
+    RX_MAX_LEN
   );
   pRxChar->setCallbacks(new RxCallbacks());
-  pRxChar->setValue("NUVIX ready");
 
   pTxChar = pService->createCharacteristic(
     CHAR_TX_UUID,
-    NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
+    NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+    64
   );
   pTxChar->setValue("OK");
 
@@ -356,21 +686,27 @@ void setupBLE() {
   pAdvertising->setName("NUVIX");
   pAdvertising->start();
 
-  Serial.println("BLE запущено як NUVIX (NUS + framing)");
+  Serial.println("[BLE] Advertising as NUVIX");
 }
+
+// =============================================================================
+//  Arduino setup() and loop()
+// =============================================================================
 
 void setup() {
   Serial.begin(115200);
+  delay(200);
+  randomSeed(esp_random());
 
   textMutex = xSemaphoreCreateMutex();
-  rxAssemblyBuffer.reserve(2048);
+  rxAssemblyBuffer.reserve(4096);
 
-  // Кнопки з підтягуванням до HIGH
+  // Buttons with internal pull-up resistors
   pinMode(BUTTON_UP, INPUT_PULLUP);
   pinMode(BUTTON_DOWN, INPUT_PULLUP);
 
-  // I2C: спочатку SDA, потім SCL
-  Wire.begin(D5, D4);
+  // I2C: SDA first, then SCL
+  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
 
   oled.begin();
   oled.enableUTF8Print();
@@ -383,15 +719,57 @@ void setup() {
 }
 
 void loop() {
+  // Watchdog connection check every 300 ms
+  if (millis() - lastConnCheckMs >= 300 && gServer != nullptr) {
+    lastConnCheckMs = millis();
+    bool nowConnected = (gServer->getConnectedCount() > 0);
+    if (nowConnected != lastObservedConnected) {
+      lastObservedConnected = nowConnected;
+      deviceConnected = nowConnected;
+      pendingStatusConnected = nowConnected;
+      pendingStatusUpdate = true;
+
+      if (!nowConnected) {
+        if (textMutex != nullptr && xSemaphoreTake(textMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          rxAssemblyBuffer.clear();
+          receivingFramed = false;
+          hasNewText = false;
+          pendingClear = false;
+          pendingEyes = false;
+          xSemaphoreGive(textMutex);
+        }
+        NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+        if (adv != nullptr && !adv->isAdvertising()) {
+          adv->start();
+        }
+        Serial.println("[BLE] Watchdog detected disconnect -> Waiting for connection");
+      }
+    }
+  }
+
+  // Priority status update: Connected / Waiting for connection
+  if (pendingStatusUpdate) {
+    bool isConn = pendingStatusConnected;
+    pendingStatusUpdate = false;
+    lastObservedConnected = isConn;
+
+    stopRobotEyes();
+    setDisplayText(isConn ? TEXT_CONNECTED : TEXT_WAITING);
+    drawScreen();
+    Serial.printf("[OLED] Status -> %s\n", isConn ? TEXT_CONNECTED : TEXT_WAITING);
+  }
+
   std::string textToRender;
   bool shouldRender = false;
   bool shouldClear = false;
+  bool shouldStartEyes = false;
+  uint8_t requestedEyeMode = EYE_AUTO;
   std::string ackToSend;
   bool shouldSendAck = false;
 
   if (textMutex != nullptr && xSemaphoreTake(textMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-    // Захист від "завислого" незавершеного фрейму
     if (receivingFramed && (millis() - lastRxMillis > FRAME_TIMEOUT_MS)) {
+      Serial.println("[RX] Frame timeout — buffer cleared");
       rxAssemblyBuffer.clear();
       receivingFramed = false;
     }
@@ -399,6 +777,10 @@ void loop() {
     if (pendingClear) {
       shouldClear = true;
       pendingClear = false;
+    } else if (pendingEyes) {
+      shouldStartEyes = true;
+      requestedEyeMode = pendingEyeMode;
+      pendingEyes = false;
     } else if (hasNewText) {
       textToRender.swap(pendingText);
       pendingText.clear();
@@ -417,10 +799,14 @@ void loop() {
   }
 
   if (shouldClear) {
-    Serial.println("Екран очищено через BLE");
+    stopRobotEyes();
+    Serial.println("[OLED] Cleared");
     clearDisplayScreen();
+  } else if (shouldStartEyes) {
+    startRobotEyes(requestedEyeMode);
   } else if (shouldRender) {
-    Serial.printf("Отримано текст (%u байт)\n", static_cast<unsigned>(textToRender.size()));
+    stopRobotEyes();
+    Serial.printf("[OLED] Rendering %u bytes\n", static_cast<unsigned>(textToRender.size()));
     setDisplayText(textToRender);
     drawScreen();
   }
@@ -429,24 +815,34 @@ void loop() {
     sendBleAck(ackToSend);
   }
 
-  // Обробка кнопок прокручування
-  if (millis() - lastPress >= DEBOUNCE_MS) {
-    int maxScroll = static_cast<int>(textLines.size()) - VISIBLE_LINES;
-    if (maxScroll < 0) maxScroll = 0;
+  // Non-blocking robot eyes animation tick
+  if (eyes.active) {
+    updateAndDrawRobotEyes();
+  }
 
-    // Ліва кнопка — вгору
+  // Physical button handling
+  if (millis() - lastPress >= DEBOUNCE_MS) {
     if (digitalRead(BUTTON_UP) == LOW) {
-      if (scrollPosition > 0) {
+      if (eyes.active) {
+        uint8_t nextMode = (eyes.selectedMode + 1) % EYE_MODE_COUNT;
+        startRobotEyes(nextMode);
+      } else if (scrollPosition > 0) {
         scrollPosition--;
         drawScreen();
       }
       lastPress = millis();
-    }
-    // Права кнопка — вниз
-    else if (digitalRead(BUTTON_DOWN) == LOW) {
-      if (scrollPosition < maxScroll) {
-        scrollPosition++;
+    } else if (digitalRead(BUTTON_DOWN) == LOW) {
+      if (eyes.active) {
+        stopRobotEyes();
         drawScreen();
+        Serial.println("[EYES] Exited via BUTTON_DOWN");
+      } else {
+        int maxScroll = static_cast<int>(textLines.size()) - VISIBLE_LINES;
+        if (maxScroll < 0) maxScroll = 0;
+        if (scrollPosition < maxScroll) {
+          scrollPosition++;
+          drawScreen();
+        }
       }
       lastPress = millis();
     }

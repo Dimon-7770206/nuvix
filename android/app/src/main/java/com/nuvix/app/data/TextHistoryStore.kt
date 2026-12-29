@@ -44,7 +44,7 @@ class TextHistoryStore(context: Context) {
 
         val now = System.currentTimeMillis()
         val existing = loadEntries()
-            .filterNot { it.text == trimmed } // підіймаємо дублікат нагору замість копіювання
+            .filterNot { it.text == trimmed } // move duplicate to top instead of duplicating
 
         val updated = (listOf(SavedTextEntry(id = now, text = trimmed, timestampMs = now)) + existing)
             .take(MAX_ENTRIES)

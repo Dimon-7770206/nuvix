@@ -3,6 +3,7 @@ package com.nuvix.app.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,9 +19,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.BluetoothDisabled
@@ -32,12 +35,15 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -68,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvix.app.ble.BleStatus
 import com.nuvix.app.ble.ConnectionState
+import com.nuvix.app.ble.EyeMode
 import com.nuvix.app.ble.NuvixProtocol
 import com.nuvix.app.data.SavedTextEntry
 import com.nuvix.app.ui.theme.NuvixAccent
@@ -174,8 +181,29 @@ fun NuvixApp(
                 OledPreviewCard(
                     lines = uiState.previewLines,
                     scrollPosition = uiState.previewScroll,
+                    isEyesMode = uiState.isEyesMode,
+                    eyeMode = uiState.selectedEyeMode,
                     onScrollUp = { viewModel.scrollPreviewUp() },
                     onScrollDown = { viewModel.scrollPreviewDown() }
+                )
+            }
+
+            item {
+                RobotEyesCard(
+                    isEyesMode = uiState.isEyesMode,
+                    selectedMode = uiState.selectedEyeMode,
+                    isConnected = bleStatus.connectionState == ConnectionState.CONNECTED,
+                    isSending = bleStatus.isSending,
+                    onToggleEyes = {
+                        if (uiState.isEyesMode) {
+                            viewModel.exitRobotEyesMode()
+                        } else {
+                            viewModel.activateRobotEyes(uiState.selectedEyeMode)
+                        }
+                    },
+                    onSelectMode = { mode ->
+                        viewModel.activateRobotEyes(mode)
+                    }
                 )
             }
 
@@ -207,7 +235,7 @@ fun NuvixApp(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Історія текстів (${uiState.history.size})",
+                            text = "Text History (${uiState.history.size})",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -215,7 +243,7 @@ fun NuvixApp(
 
                     if (uiState.history.isNotEmpty()) {
                         TextButton(onClick = { viewModel.clearHistory() }) {
-                            Text("Очистити все", color = NuvixTextSecondary)
+                            Text("Clear all", color = NuvixTextSecondary)
                         }
                     }
                 }
@@ -230,7 +258,7 @@ fun NuvixApp(
                         border = BorderStroke(1.dp, NuvixOutline)
                     ) {
                         Text(
-                            text = "Тут з’являться тексти, які ви надсилали на NUVIX.",
+                            text = "Texts you send to NUVIX will appear here.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = NuvixTextSecondary,
                             modifier = Modifier.padding(16.dp)
@@ -266,10 +294,10 @@ private fun ConnectionCard(
     val state = bleStatus.connectionState
     val statusColor = connectionColor(state)
     val statusLabel = when (state) {
-        ConnectionState.DISCONNECTED -> "Відключено"
-        ConnectionState.SCANNING -> "Пошук NUVIX..."
-        ConnectionState.CONNECTING -> "Підключення..."
-        ConnectionState.CONNECTED -> "Підключено до ${bleStatus.deviceName ?: "NUVIX"}"
+        ConnectionState.DISCONNECTED -> "Disconnected"
+        ConnectionState.SCANNING -> "Scanning for NUVIX..."
+        ConnectionState.CONNECTING -> "Connecting..."
+        ConnectionState.CONNECTED -> "Connected to ${bleStatus.deviceName ?: "NUVIX"}"
     }
     val statusIcon = when (state) {
         ConnectionState.DISCONNECTED -> Icons.Rounded.BluetoothDisabled
@@ -327,9 +355,9 @@ private fun ConnectionCard(
                         )
                         val subtitle = when {
                             state == ConnectionState.CONNECTED && !bleStatus.lastAck.isNullOrBlank() ->
-                                "ACK: ${bleStatus.lastAck} · пакет до ${NuvixProtocol.maxPayloadBytesForMtu(bleStatus.negotiatedMtu)} Б"
+                                "ACK: ${bleStatus.lastAck} · up to ${NuvixProtocol.maxPayloadBytesForMtu(bleStatus.negotiatedMtu)} B/pkt"
                             state == ConnectionState.CONNECTED ->
-                                "Пакет до ${NuvixProtocol.maxPayloadBytesForMtu(bleStatus.negotiatedMtu)} байт"
+                                "Up to ${NuvixProtocol.maxPayloadBytesForMtu(bleStatus.negotiatedMtu)} bytes per packet"
                             !bleStatus.deviceAddress.isNullOrBlank() -> bleStatus.deviceAddress
                             else -> "Nordic UART Service (BLE)"
                         }
@@ -351,7 +379,7 @@ private fun ConnectionCard(
                             onClick = onConnectClick,
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text("Знайти")
+                            Text("Connect")
                         }
                     }
 
@@ -360,7 +388,7 @@ private fun ConnectionCard(
                             onClick = onDisconnectClick,
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text("Стоп")
+                            Text("Stop")
                         }
                     }
 
@@ -370,7 +398,7 @@ private fun ConnectionCard(
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, NuvixOutline)
                         ) {
-                            Text("Відключити")
+                            Text("Disconnect")
                         }
                     }
                 }
@@ -384,7 +412,7 @@ private fun ConnectionCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Автоперепідключення",
+                    text = "Auto-reconnect",
                     style = MaterialTheme.typography.bodySmall,
                     color = NuvixTextSecondary
                 )
@@ -396,6 +424,129 @@ private fun ConnectionCard(
                         checkedTrackColor = NuvixAccent
                     )
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RobotEyesCard(
+    isEyesMode: Boolean,
+    selectedMode: EyeMode,
+    isConnected: Boolean,
+    isSending: Boolean,
+    onToggleEyes: () -> Unit,
+    onSelectMode: (EyeMode) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = NuvixSurface),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isEyesMode) NuvixAccent.copy(alpha = 0.7f) else NuvixOutline
+        )
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(NuvixAccent.copy(alpha = if (isEyesMode) 0.24f else 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            tint = NuvixAccent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "Robot Eyes",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NuvixTextPrimary
+                        )
+                        Text(
+                            text = when {
+                                isEyesMode && isConnected -> "Active on OLED (${selectedMode.label})"
+                                isEyesMode -> "Preview active (connect to send)"
+                                else -> "Animated blinking & expressions"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NuvixTextSecondary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                if (isEyesMode) {
+                    OutlinedButton(
+                        onClick = onToggleEyes,
+                        enabled = !isSending,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, NuvixOutline)
+                    ) {
+                        Text("Exit")
+                    }
+                } else {
+                    Button(
+                        onClick = onToggleEyes,
+                        enabled = !isSending,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Show Eyes")
+                    }
+                }
+            }
+
+            if (isEyesMode) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    EyeMode.entries.forEach { mode ->
+                        val selected = mode == selectedMode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectMode(mode) },
+                            label = {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = NuvixAccent.copy(alpha = 0.22f),
+                                selectedLabelColor = NuvixAccent,
+                                containerColor = NuvixSurfaceVariant,
+                                labelColor = NuvixTextSecondary
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -438,7 +589,7 @@ private fun ErrorBanner(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Закрити",
+                    contentDescription = "Dismiss",
                     tint = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.size(16.dp)
                 )
@@ -478,7 +629,7 @@ private fun TextComposerCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Текст для OLED",
+                    text = "Text for OLED",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -489,7 +640,7 @@ private fun TextComposerCard(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Clear,
-                            contentDescription = "Очистити поле",
+                            contentDescription = "Clear text field",
                             tint = NuvixTextSecondary,
                             modifier = Modifier.size(18.dp)
                         )
@@ -507,7 +658,7 @@ private fun TextComposerCard(
                     .heightIn(min = 120.dp, max = 240.dp),
                 placeholder = {
                     Text(
-                        "Вставте або введіть текст будь-якої довжини (українською чи англійською)...",
+                        "Type or paste text of any length (English, Cyrillic, UTF-8)...",
                         color = NuvixTextSecondary
                     )
                 },
@@ -528,12 +679,12 @@ private fun TextComposerCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "${uiState.utf8ByteCount} / ${NuvixProtocol.MAX_TEXT_BYTES} байт",
+                    text = "${uiState.utf8ByteCount} / ${NuvixProtocol.MAX_TEXT_BYTES} bytes",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isOverLimit) NuvixError else NuvixTextSecondary
                 )
                 Text(
-                    text = if (packetEstimate > 0) "Пакетів: $packetEstimate" else "Рядків: ${uiState.previewLines.size}",
+                    text = if (packetEstimate > 0) "Packets: $packetEstimate" else "Lines: ${uiState.previewLines.size}",
                     style = MaterialTheme.typography.labelSmall,
                     color = NuvixTextSecondary
                 )
@@ -552,7 +703,7 @@ private fun TextComposerCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Відправка: ${bleStatus.sentBytes} / ${bleStatus.totalBytes} байт (${(bleStatus.sendProgress * 100).toInt()}%)",
+                    text = "Sending: ${bleStatus.sentBytes} / ${bleStatus.totalBytes} bytes (${(bleStatus.sendProgress * 100).toInt()}%)",
                     style = MaterialTheme.typography.labelSmall,
                     color = NuvixAccent
                 )
@@ -577,7 +728,7 @@ private fun TextComposerCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Надіслати")
+                    Text("Send")
                 }
 
                 OutlinedButton(
@@ -590,11 +741,11 @@ private fun TextComposerCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteSweep,
-                        contentDescription = "Очистити екран",
+                        contentDescription = "Clear screen",
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Очистити екран")
+                    Text("Clear")
                 }
             }
         }
@@ -609,7 +760,7 @@ private fun HistoryItemCard(
     onSend: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val formatter = remember { SimpleDateFormat("dd.MM, HH:mm", Locale("uk", "UA")) }
+    val formatter = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.US) }
     val dateLabel = remember(entry.timestampMs) {
         if (entry.timestampMs > 0L) formatter.format(Date(entry.timestampMs)) else ""
     }
@@ -640,7 +791,7 @@ private fun HistoryItemCard(
                 Text(
                     text = buildString {
                         if (dateLabel.isNotEmpty()) append("$dateLabel · ")
-                        append("${entry.text.toByteArray(Charsets.UTF_8).size} байт")
+                        append("${entry.text.toByteArray(Charsets.UTF_8).size} bytes")
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = NuvixTextSecondary
@@ -650,7 +801,7 @@ private fun HistoryItemCard(
             IconButton(onClick = onSend, enabled = canSend) {
                 Icon(
                     imageVector = Icons.Rounded.Send,
-                    contentDescription = "Надіслати ще раз",
+                    contentDescription = "Send again",
                     tint = if (canSend) NuvixAccent else NuvixTextSecondary.copy(alpha = 0.4f),
                     modifier = Modifier.size(19.dp)
                 )
@@ -659,7 +810,7 @@ private fun HistoryItemCard(
             IconButton(onClick = onDelete) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Видалити з історії",
+                    contentDescription = "Delete from history",
                     tint = NuvixTextSecondary,
                     modifier = Modifier.size(19.dp)
                 )

@@ -121,11 +121,11 @@ class NuvixBleManager(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun startScanAndConnect() {
         if (!isBluetoothAvailable()) {
-            updateError("Цей пристрій не підтримує Bluetooth LE.")
+            updateError("This device does not support Bluetooth LE.")
             return
         }
         if (!isBluetoothEnabled()) {
-            updateError("Bluetooth вимкнено. Увімкніть його та спробуйте ще раз.")
+            updateError("Bluetooth is turned off. Enable it and try again.")
             return
         }
 
@@ -142,12 +142,12 @@ class NuvixBleManager(private val context: Context) {
         val scanner = try {
             bluetoothAdapter?.bluetoothLeScanner
         } catch (_: SecurityException) {
-            updateError("Немає дозволу на сканування Bluetooth.")
+            updateError("Missing Bluetooth scan permission.")
             return
         }
 
         if (scanner == null) {
-            updateError("Не вдалося запустити BLE-сканер. Перевірте Bluetooth.")
+            updateError("Could not start BLE scanner. Check Bluetooth.")
             return
         }
 
@@ -177,7 +177,7 @@ class NuvixBleManager(private val context: Context) {
                 stopScanInternal()
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    lastError = "Помилка сканування BLE (код $errorCode)."
+                    lastError = "BLE scan failed (code $errorCode)."
                 )
             }
         }
@@ -189,7 +189,7 @@ class NuvixBleManager(private val context: Context) {
         )
 
         try {
-            // Без жорсткого апаратного фільтру, щоб надійно ловити пристрої, що шлють UUID/ім'я у scan response
+            // No strict hardware filter so devices advertising UUID/name in scan response are caught reliably
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
@@ -198,14 +198,14 @@ class NuvixBleManager(private val context: Context) {
             currentScanCallback = null
             _status.value = _status.value.copy(
                 connectionState = ConnectionState.DISCONNECTED,
-                lastError = "Немає дозволів Bluetooth для пошуку NUVIX."
+                lastError = "Missing Bluetooth permissions to scan for NUVIX."
             )
             return
         } catch (e: Exception) {
             currentScanCallback = null
             _status.value = _status.value.copy(
                 connectionState = ConnectionState.DISCONNECTED,
-                lastError = "Помилка запуску пошуку: ${e.message ?: "невідома помилка"}."
+                lastError = "Failed to start scan: ${e.message ?: "unknown error"}."
             )
             return
         }
@@ -217,7 +217,7 @@ class NuvixBleManager(private val context: Context) {
                 stopScanInternal()
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    lastError = "Пристрій NUVIX не знайдено. Перевірте, що плата увімкнена."
+                    lastError = "NUVIX device not found. Make sure the board is powered on."
                 )
             }
         }
@@ -265,7 +265,7 @@ class NuvixBleManager(private val context: Context) {
         lastDeviceAddress = device.address
         mtuFallbackJob?.cancel()
 
-        // Закриваємо попередній GATT, якщо залишився
+        // Close any leftover GATT instance
         bluetoothGatt?.let { old ->
             try {
                 old.close()
@@ -294,12 +294,12 @@ class NuvixBleManager(private val context: Context) {
             } catch (_: SecurityException) {
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    lastError = "Немає дозволу BLUETOOTH_CONNECT."
+                    lastError = "Missing BLUETOOTH_CONNECT permission."
                 )
             } catch (e: Exception) {
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    lastError = "Не вдалося підключитися: ${e.message ?: "невідома помилка"}."
+                    lastError = "Connection failed: ${e.message ?: "unknown error"}."
                 )
             }
         }
@@ -335,13 +335,13 @@ class NuvixBleManager(private val context: Context) {
             if (!started) {
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    lastError = "Не вдалося запустити пошук сервісів GATT."
+                    lastError = "Could not start GATT service discovery."
                 )
             }
         } catch (_: SecurityException) {
             _status.value = _status.value.copy(
                 connectionState = ConnectionState.DISCONNECTED,
-                lastError = "Втрачено дозвіл BLUETOOTH_CONNECT."
+                lastError = "Lost BLUETOOTH_CONNECT permission."
             )
         }
     }
@@ -350,7 +350,7 @@ class NuvixBleManager(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
-                handleDisconnect(gatt, "З’єднання розірвано (код GATT $status).")
+                handleDisconnect(gatt, "Connection lost (GATT code $status).")
                 return
             }
 
@@ -364,7 +364,7 @@ class NuvixBleManager(private val context: Context) {
                         lastError = null
                     )
 
-                    // Запитуємо максимальний MTU (517), потім шукаємо сервіси
+                    // Request maximum MTU (517) before discovering services
                     val mtuRequested = try {
                         gatt.requestMtu(NuvixProtocol.TARGET_MTU)
                     } catch (_: Exception) {
@@ -374,7 +374,7 @@ class NuvixBleManager(private val context: Context) {
                     if (!mtuRequested) {
                         startServiceDiscoveryOnce(gatt)
                     } else {
-                        // Захист на випадок, якщо смартфон не викличе onMtuChanged
+                        // Fallback in case the phone never invokes onMtuChanged
                         mtuFallbackJob?.cancel()
                         mtuFallbackJob = scope.launch {
                             delay(1_800L)
@@ -399,7 +399,7 @@ class NuvixBleManager(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                updateError("Помилка читання сервісів BLE (код $status).")
+                updateError("Failed to read BLE services (code $status).")
                 disconnect()
                 return
             }
@@ -409,7 +409,7 @@ class NuvixBleManager(private val context: Context) {
             val tx = service?.getCharacteristic(NuvixProtocol.CHAR_TX_UUID)
 
             if (service == null || rx == null) {
-                updateError("На пристрої не знайдено сервіс Nordic UART (NUVIX).")
+                updateError("Nordic UART service (NUVIX) not found on device.")
                 disconnect()
                 return
             }
@@ -422,7 +422,7 @@ class NuvixBleManager(private val context: Context) {
                 lastError = null
             )
 
-            // Підписуємось на TX-сповіщення (опційний ACK від плати)
+            // Subscribe to TX notifications (optional ACK from board)
             if (tx != null) {
                 scope.launch {
                     enableTxNotifications(gatt, tx)
@@ -503,7 +503,7 @@ class NuvixBleManager(private val context: Context) {
                 withTimeoutOrNull(3_000L) { deferred.await() }
             }
         } catch (_: Exception) {
-            // ACK-сповіщення опційні, тож помилка підписки не блокує відправку тексту
+            // ACK notifications are optional, so subscription failure does not block text writes
         } finally {
             pendingDescriptorDeferred = null
         }
@@ -568,20 +568,20 @@ class NuvixBleManager(private val context: Context) {
     }
 
     /**
-     * Надсилає текст будь-якої довжини (до MAX_TEXT_BYTES) по черзі фреймованими UTF-8 пакетами.
+     * Sends text of any length (up to MAX_TEXT_BYTES) sequentially as framed UTF-8 packets.
      */
     suspend fun sendText(text: String): Result<Int> = writeMutex.withLock {
         val gatt = bluetoothGatt
         val rx = rxCharacteristic
         if (gatt == null || rx == null || _status.value.connectionState != ConnectionState.CONNECTED) {
-            return@withLock Result.failure(IllegalStateException("Немає підключення до NUVIX."))
+            return@withLock Result.failure(IllegalStateException("Not connected to NUVIX."))
         }
 
         val byteCount = text.toByteArray(Charsets.UTF_8).size
         if (byteCount > NuvixProtocol.MAX_TEXT_BYTES) {
             return@withLock Result.failure(
                 IllegalArgumentException(
-                    "Текст завеликий ($byteCount байт). Максимум — ${NuvixProtocol.MAX_TEXT_BYTES} байт."
+                    "Text is too large ($byteCount bytes). Maximum is ${NuvixProtocol.MAX_TEXT_BYTES} bytes."
                 )
             )
         }
@@ -600,7 +600,7 @@ class NuvixBleManager(private val context: Context) {
             for (packet in packets) {
                 val written = writePacketSuspending(gatt, rx, packet)
                 if (!written) {
-                    val msg = "Збій передачі пакета. Перевірте зв’язок із NUVIX."
+                    val msg = "Packet transmission failed. Check connection to NUVIX."
                     _status.value = _status.value.copy(
                         isSending = false,
                         lastError = msg
@@ -633,20 +633,20 @@ class NuvixBleManager(private val context: Context) {
             )
             Result.success(totalBytes)
         } catch (e: Exception) {
-            val msg = "Помилка відправки: ${e.message ?: "невідома помилка"}."
+            val msg = "Send error: ${e.message ?: "unknown error"}."
             _status.value = _status.value.copy(isSending = false, lastError = msg)
             Result.failure(e)
         }
     }
 
     /**
-     * Надсилає команду очищення OLED-екрана.
+     * Sends the command to clear the OLED screen.
      */
     suspend fun clearScreen(): Result<Unit> = writeMutex.withLock {
         val gatt = bluetoothGatt
         val rx = rxCharacteristic
         if (gatt == null || rx == null || _status.value.connectionState != ConnectionState.CONNECTED) {
-            return@withLock Result.failure(IllegalStateException("Немає підключення до NUVIX."))
+            return@withLock Result.failure(IllegalStateException("Not connected to NUVIX."))
         }
 
         _status.value = _status.value.copy(isSending = true, lastError = null)
@@ -656,14 +656,48 @@ class NuvixBleManager(private val context: Context) {
             if (ok) {
                 Result.success(Unit)
             } else {
-                val msg = "Не вдалося надіслати команду очищення."
+                val msg = "Failed to send clear command."
                 _status.value = _status.value.copy(lastError = msg)
                 Result.failure(IllegalStateException(msg))
             }
         } catch (e: Exception) {
             _status.value = _status.value.copy(
                 isSending = false,
-                lastError = "Помилка очищення: ${e.message ?: "невідома помилка"}."
+                lastError = "Clear error: ${e.message ?: "unknown error"}."
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Sends the command to display animated robot eyes on the OLED screen.
+     */
+    suspend fun sendRobotEyes(mode: EyeMode): Result<Unit> = writeMutex.withLock {
+        val gatt = bluetoothGatt
+        val rx = rxCharacteristic
+        if (gatt == null || rx == null || _status.value.connectionState != ConnectionState.CONNECTED) {
+            return@withLock Result.failure(IllegalStateException("Not connected to NUVIX."))
+        }
+
+        _status.value = _status.value.copy(isSending = true, lastError = null)
+        return@withLock try {
+            val ok = writePacketSuspending(
+                gatt,
+                rx,
+                byteArrayOf(NuvixProtocol.OP_EYES, mode.code)
+            )
+            _status.value = _status.value.copy(isSending = false)
+            if (ok) {
+                Result.success(Unit)
+            } else {
+                val msg = "Failed to send robot eyes command."
+                _status.value = _status.value.copy(lastError = msg)
+                Result.failure(IllegalStateException(msg))
+            }
+        } catch (e: Exception) {
+            _status.value = _status.value.copy(
+                isSending = false,
+                lastError = "Robot eyes error: ${e.message ?: "unknown error"}."
             )
             Result.failure(e)
         }
