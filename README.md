@@ -21,6 +21,8 @@ Grab the ready-to-use files from the **[Releases](https://github.com/Dimon-77702
 | **Breadboard / Perfboard** | Standard mini breadboard or PCB | 1 | Optional for prototyping or final enclosure |
 | **USB-C Data Cable** | USB-C (data-capable, not charge-only) | 1 | For flashing firmware and 5V power |
 | **LiPo Battery (Optional)** | 3.7V single-cell LiPo | 1 | For portable builds (XIAO ESP32-C3 has built-in charging pads) |
+| **Resistors (Battery Divider)** | 10 kΩ (1/4W) | 2 | Voltage divider on `D0` to measure LiPo battery level |
+| **Power Switch (Optional)** | SPDT / slide switch | 1 | Disconnects battery `+` from the divider / board |
 
 > **Warning:** XIAO ESP32-C3 GPIOs use **3.3V logic**. Always power the OLED display from `3V3`, not `5V`.
 
@@ -33,8 +35,10 @@ Grab the ready-to-use files from the **[Releases](https://github.com/Dimon-77702
 | OLED `SDA` | **`D5`** | GPIO 7 | I²C Data (set in `Wire.begin(D5, D4)`) |
 | OLED `SCL` | **`D4`** | GPIO 6 | I²C Clock (set in `Wire.begin(D5, D4)`) |
 | Button UP (one leg) | **`D1`** | GPIO 3 | Text: Scroll up · Robot Eyes: Next mood |
-| Button DOWN (one leg) | **`D2`** | GPIO 4 | Text: Scroll down · Robot Eyes: Exit to text |
+| Button DOWN (one leg) | **`D2`** | GPIO 4 | Single press: Scroll down / Exit eyes · **Double press: Toggle status shade** |
 | Both buttons (other leg) | `GND` | — | Pulled low when pressed |
+| Battery `+` (via switch + `10 kΩ`) | **`D0`** | GPIO 2 | Analog battery voltage sensing (`ADC1_CH2`, 1:2 divider) |
+| Resistor `10 kΩ` (`D0` to `GND`) | **`GND`** | — | Lower leg of the battery voltage divider |
 
 ---
 
@@ -69,6 +73,7 @@ nuvix/
 - Smooth, non-blocking **~30 FPS animated robot eyes** on the 128×64 SSD1306 OLED (natural blinking, occasional double-blinks, smooth gaze interpolation, subtle breathing bounce)
 - Full **English & Cyrillic UTF-8** text rendering via `u8g2_font_6x12_t_cyrillic`
 - Physical button controls (`D1` / `D2`) for scrolling text or cycling/exiting eye expressions
+- **Double-press `D2` (right button)** to toggle a compact **top status shade** showing Bluetooth connection status and live **LiPo battery level** (percentage + horizontal bar indicator from the `D0` 10 kΩ / 10 kΩ voltage divider)
 - Connection watchdog & automatic re-advertising after disconnect
 - Backward compatible with plain text writes from **nRF Connect**
 
