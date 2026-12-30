@@ -13,6 +13,7 @@
 //  Features:
 //    - Long UTF-8 text (English, Cyrillic, etc.) via framed Nordic UART (NUS)
 //    - Animated robot eyes mode (Auto, Normal, Happy, Surprised, Sleepy, Wink)
+//    - Top status shade (Bluetooth status + LiPo battery level on D0 voltage divider)
 // =============================================================================
 
 // OLED 128x64 I2C pins: SDA = D5 (GPIO 7), SCL = D4 (GPIO 6)
@@ -27,8 +28,19 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(
 // Push buttons (wired to GND with internal pull-up)
 // In text mode:  D1 = scroll up, D2 = scroll down
 // In eyes mode:  D1 = next expression, D2 = exit back to text
+// Double-press D2 (right button): toggle top status shade (BT + battery)
 #define BUTTON_UP D1
 #define BUTTON_DOWN D2
+
+// Battery voltage divider on D0 (GPIO 2, ADC1_CH2):
+// Battery(+) -> switch -> 10kΩ -> D0 -> 10kΩ -> GND (ratio = 2.0)
+#define BATTERY_PIN D0
+static constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
+static constexpr float BATTERY_MIN_V = 3.30f;
+static constexpr float BATTERY_MAX_V = 4.20f;
+static constexpr unsigned long BATTERY_READ_INTERVAL_MS = 1000;
+static constexpr unsigned long DOUBLE_CLICK_MS = 400;
+static constexpr int STATUS_SHADE_HEIGHT = 14;
 
 // Nordic UART Service (NUS)
 #define SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -71,6 +83,17 @@ const char* TEXT_CONNECTED = "Connected";
 std::vector<std::string> textLines;
 int scrollPosition = 0;
 unsigned long lastPress = 0;
+
+// Right button (D2) double-press detection state
+bool downButtonLastState = HIGH;
+bool downSingleClickPending = false;
+unsigned long downFirstClickMs = 0;
+
+// Status shade & battery state
+bool statusShadeOpen = false;
+float batteryVoltage = 0.0f;
+int batteryPercent = 0;
+unsigned long lastBatteryReadMs = 0;
 
 // BLE state
 NimBLEServer* gServer = nullptr;
@@ -166,6 +189,63 @@ void drawSafeRBox(int x, int y, int w, int h, int r) {
   int maxR = ((w < h) ? w : h) / 2;
   int clampedR = (r < 0) ? 0 : ((r > maxR) ? maxR : r);
   oled.drawRBox(x, y, w, h, clampedR);
+}
+
+void updateBatteryReading() {
+  uint32_t sumMv = 0;
+  constexpr int SAMPLES = 16;
+  for (int i = 0; i < SAMPLES; i++) {
+    sumMv += analogReadMilliVolts(BATTERY_PIN);
+  }
+  float pinVoltage = (static_cast<float>(sumMv) / SAMPLES) / 1000.0f;
+  batteryVoltage = pinVoltage * BATTERY_DIVIDER_RATIO;
+
+  float pct = (batteryVoltage - BATTERY_MIN_V) / (BATTERY_MAX_V - BATTERY_MIN_V) * 100.0f;
+  if (pct < 0.0f) pct = 0.0f;
+  if (pct > 100.0f) pct = 100.0f;
+  batteryPercent = static_cast<int>(roundf(pct));
+}
+
+void drawStatusShade() {
+  if (!statusShadeOpen) return;
+
+  // Solid black background to cleanly overlay text or eyes
+  oled.setDrawColor(0);
+  oled.drawBox(0, 0, SCREEN_WIDTH, STATUS_SHADE_HEIGHT);
+
+  oled.setDrawColor(1);
+  // Bottom border line of the shade
+  oled.drawHLine(0, STATUS_SHADE_HEIGHT - 1, SCREEN_WIDTH);
+
+  // Small Bluetooth rune icon on the left
+  oled.drawVLine(5, 2, 9);
+  oled.drawLine(5, 2, 8, 4);
+  oled.drawLine(8, 4, 3, 8);
+  oled.drawLine(5, 10, 8, 8);
+  oled.drawLine(8, 8, 3, 4);
+
+  oled.setFont(u8g2_font_5x7_tr);
+  oled.drawStr(12, 9, deviceConnected ? "BT" : "--");
+
+  // Battery percentage text on the right
+  char batBuf[8];
+  snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
+  int textW = oled.getStrWidth(batBuf);
+
+  // Battery charge line/bar in the top-right corner
+  const int barX = 96;
+  const int barY = 4;
+  const int barW = 28;
+  const int barH = 5;
+  oled.drawFrame(barX, barY, barW, barH);
+  oled.drawBox(barX + barW, barY + 1, 2, barH - 2); // terminal cap
+
+  int fillW = ((barW - 2) * batteryPercent) / 100;
+  if (fillW > 0) {
+    oled.drawBox(barX + 1, barY + 1, fillW, barH - 2);
+  }
+
+  oled.drawStr(barX - textW - 3, 9, batBuf);
 }
 
 // =============================================================================
@@ -285,6 +365,7 @@ void drawScreen() {
     }
   }
 
+  drawStatusShade();
   oled.sendBuffer();
 }
 
@@ -505,6 +586,7 @@ void updateAndDrawRobotEyes() {
     }
   }
 
+  drawStatusShade();
   oled.sendBuffer();
 }
 
@@ -705,6 +787,12 @@ void setup() {
   pinMode(BUTTON_UP, INPUT_PULLUP);
   pinMode(BUTTON_DOWN, INPUT_PULLUP);
 
+  // Battery ADC input on D0 (12-bit, 0..3.3V range)
+  analogReadResolution(12);
+  analogSetPinAttenuation(BATTERY_PIN, ADC_11db);
+  updateBatteryReading();
+  lastBatteryReadMs = millis();
+
   // I2C: SDA first, then SCL
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
 
@@ -815,36 +903,73 @@ void loop() {
     sendBleAck(ackToSend);
   }
 
+  // Periodically sample battery voltage on D0
+  if (millis() - lastBatteryReadMs >= BATTERY_READ_INTERVAL_MS) {
+    lastBatteryReadMs = millis();
+    int prevPct = batteryPercent;
+    updateBatteryReading();
+    if (statusShadeOpen && !eyes.active && batteryPercent != prevPct) {
+      drawScreen();
+    }
+  }
+
   // Non-blocking robot eyes animation tick
   if (eyes.active) {
     updateAndDrawRobotEyes();
   }
 
   // Physical button handling
-  if (millis() - lastPress >= DEBOUNCE_MS) {
-    if (digitalRead(BUTTON_UP) == LOW) {
-      if (eyes.active) {
-        uint8_t nextMode = (eyes.selectedMode + 1) % EYE_MODE_COUNT;
-        startRobotEyes(nextMode);
-      } else if (scrollPosition > 0) {
-        scrollPosition--;
+  const unsigned long now = millis();
+
+  // Left/UP button (D1)
+  if (now - lastPress >= DEBOUNCE_MS && digitalRead(BUTTON_UP) == LOW) {
+    if (eyes.active) {
+      uint8_t nextMode = (eyes.selectedMode + 1) % EYE_MODE_COUNT;
+      startRobotEyes(nextMode);
+    } else if (scrollPosition > 0) {
+      scrollPosition--;
+      drawScreen();
+    }
+    lastPress = now;
+  }
+
+  // Right/DOWN button (D2): single press = scroll down / exit eyes, double press = toggle status shade
+  bool downState = digitalRead(BUTTON_DOWN);
+  if (downState == LOW && downButtonLastState == HIGH && (now - lastPress >= DEBOUNCE_MS)) {
+    lastPress = now;
+    if (downSingleClickPending && (now - downFirstClickMs <= DOUBLE_CLICK_MS)) {
+      // Double press detected -> toggle top status shade
+      downSingleClickPending = false;
+      statusShadeOpen = !statusShadeOpen;
+      updateBatteryReading();
+      if (!eyes.active) {
         drawScreen();
       }
-      lastPress = millis();
-    } else if (digitalRead(BUTTON_DOWN) == LOW) {
-      if (eyes.active) {
-        stopRobotEyes();
+      Serial.printf("[UI] Status shade %s (bat=%d%% %.2fV)\n",
+                    statusShadeOpen ? "OPEN" : "CLOSED",
+                    batteryPercent,
+                    batteryVoltage);
+    } else {
+      downSingleClickPending = true;
+      downFirstClickMs = now;
+    }
+  }
+  downButtonLastState = downState;
+
+  // Fire pending single-press action once double-click window expires
+  if (downSingleClickPending && (now - downFirstClickMs > DOUBLE_CLICK_MS)) {
+    downSingleClickPending = false;
+    if (eyes.active) {
+      stopRobotEyes();
+      drawScreen();
+      Serial.println("[EYES] Exited via BUTTON_DOWN");
+    } else {
+      int maxScroll = static_cast<int>(textLines.size()) - VISIBLE_LINES;
+      if (maxScroll < 0) maxScroll = 0;
+      if (scrollPosition < maxScroll) {
+        scrollPosition++;
         drawScreen();
-        Serial.println("[EYES] Exited via BUTTON_DOWN");
-      } else {
-        int maxScroll = static_cast<int>(textLines.size()) - VISIBLE_LINES;
-        if (maxScroll < 0) maxScroll = 0;
-        if (scrollPosition < maxScroll) {
-          scrollPosition++;
-          drawScreen();
-        }
       }
-      lastPress = millis();
     }
   }
 }
