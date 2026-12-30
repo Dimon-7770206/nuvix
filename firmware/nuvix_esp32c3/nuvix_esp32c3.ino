@@ -375,6 +375,7 @@ void clearDisplayScreen() {
   scrollPosition = 0;
   oled.setDrawColor(1);
   oled.clearBuffer();
+  drawStatusShade();
   oled.sendBuffer();
 }
 

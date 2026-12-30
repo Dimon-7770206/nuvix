@@ -5,7 +5,7 @@ A complete BLE companion app and Arduino sketch for sending **long UTF-8 text (E
 ## One-Click Download
 
 Grab the ready-to-use files from the **[Releases](https://github.com/Dimon-7770206/nuvix/releases/latest)** tab:
-- **`NUVIX-v1.1.0.apk`** — Android app (install directly on your phone, no PC build required)
+- **`NUVIX-v1.2.0.apk`** — Android app (install directly on your phone, no PC build required)
 - **`nuvix_esp32c3.ino`** — Arduino sketch for the Seeed Studio XIAO ESP32-C3
 
 ---
@@ -111,7 +111,7 @@ Buffer limit on the ESP32-C3 is **32,768 bytes**. Sending raw text without an op
 
 ## 2. Installing the Android APK
 
-1. Open the **[Releases](https://github.com/Dimon-7770206/nuvix/releases/latest)** tab and tap **`NUVIX-v1.1.0.apk`** to download in one click.
+1. Open the **[Releases](https://github.com/Dimon-7770206/nuvix/releases/latest)** tab and tap **`NUVIX-v1.2.0.apk`** to download in one click.
 2. Open the downloaded `.apk` on your Android phone (Android 8.0 / API 26+) and allow installing from unknown sources if prompted.
 3. Launch **NUVIX**, tap **Connect**, and grant Bluetooth permissions.
 4. Once connected, the status turns green and shows the negotiated **MTU** (e.g., `MTU 517`).
@@ -122,7 +122,7 @@ Buffer limit on the ESP32-C3 is **32,768 bytes**. Sending raw text without an op
 ## 3. Building from Source (Optional)
 
 ### GitHub Actions
-Every push to `main` builds `app-debug.apk` automatically in the **Actions** tab (`NUVIX-debug-apk`). Pushing a tag matching `v*` (e.g., `v1.1.0`) automatically publishes a GitHub Release with both the `.apk` and `nuvix_esp32c3.ino`.
+Every push to `main` builds `app-debug.apk` automatically in the **Actions** tab (`NUVIX-debug-apk`). Pushing a tag matching `v*` (e.g., `v1.2.0`) automatically publishes a GitHub Release with both the `.apk` and `nuvix_esp32c3.ino`.
 
 ### Android Studio
 1. Open the `android/` directory in **Android Studio** (JDK 17 + Android SDK Platform 35).
